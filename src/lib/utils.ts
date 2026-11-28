@@ -16,7 +16,7 @@ export function formatCurrency(amount: number | undefined | null, currency = 'US
  * uno viera una hora distinta no habria forma de cuadrar un cobro contra
  * Stripe, que reporta en la zona de la cuenta.
  */
-const ZONA = 'America/New_York';
+export const ZONA = 'America/New_York';
 
 /** Un timestamp sin zona: `2026-10-16T18:54:37.981` o con espacio en medio. */
 const SIN_ZONA = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;

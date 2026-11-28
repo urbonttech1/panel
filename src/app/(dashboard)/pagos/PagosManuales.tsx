@@ -18,12 +18,13 @@
  *     banco; aquí sólo se deja constancia de que ya ocurrió.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { adminFetch } from '@/lib/api';
 import { formatCurrency, formatDate } from '@/lib/utils';
 import { Skeleton } from '@/components/ui/skeleton';
 import CuentasDeCobro, { type CuentaDeCobro } from './CuentasDeCobro';
 import DialogoDePago from './DialogoDePago';
+import HistorialDePagos from './HistorialDePagos';
 import { toast } from 'sonner';
 import { AlertTriangle, Car, ConciergeBell, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 
@@ -35,17 +36,6 @@ interface Saldo {
   desde: string;
   hasta: string;
   cuenta: CuentaDeCobro | null;
-}
-
-interface Pago {
-  id: string;
-  payeeId: string;
-  payeeType: 'driver' | 'valet';
-  amountCents: number;
-  method: string;
-  reference: string | null;
-  paidAt: string;
-  createdBy: string;
 }
 
 /**
@@ -79,30 +69,38 @@ async function subirComprobante(payeeId: string, archivo: File): Promise<string>
 
 export default function PagosManuales() {
   const [saldos, setSaldos] = useState<Saldo[]>([]);
-  const [recientes, setRecientes] = useState<Pago[]>([]);
   const [cuentas, setCuentas] = useState<CuentaDeCobro[]>([]);
+  // El esqueleto es sólo de la PRIMERA carga. Después se actualiza en su sitio: si
+  // cada recarga lo volviera a pintar, desmontaría el historial y perdería los
+  // filtros que se acaban de elegir.
   const [cargando, setCargando] = useState(true);
+  const [actualizando, setActualizando] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Sube cuando se recarga tras la primera vez: el historial lo usa para volver a
+  // pedirse y enseñar el pago que se acaba de registrar.
+  const [version, setVersion] = useState(0);
+  const primeraCarga = useRef(true);
 
   const cargar = useCallback(async () => {
-    setCargando(true);
+    setActualizando(true);
     setError(null);
     try {
-      const [s, r, c] = await Promise.all([
+      const [s, c] = await Promise.all([
         adminFetch('/payouts/balances'),
-        adminFetch('/payouts/recent?limite=20'),
         // Las cuentas se piden aparte de los saldos: quien acaba de registrar la
         // suya y aún no tiene dinero no sale en `balances`, y es justo a quien
         // hay que validar. Si esta lectura falla, el resto de la pantalla sigue.
         adminFetch('/payouts/accounts').catch(() => []),
       ]);
       setSaldos(Array.isArray(s) ? s : []);
-      setRecientes(Array.isArray(r) ? r : []);
       setCuentas(Array.isArray(c) ? c : []);
+      if (!primeraCarga.current) setVersion((v) => v + 1);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'No se pudieron cargar los pagos.');
     } finally {
+      primeraCarga.current = false;
       setCargando(false);
+      setActualizando(false);
     }
   }, []);
 
@@ -145,7 +143,7 @@ export default function PagosManuales() {
           onClick={() => void cargar()}
           className="ml-auto flex items-center gap-1.5 text-[13px] text-gray-500 hover:text-gray-700"
         >
-          <RefreshCw className="w-3.5 h-3.5" /> Actualizar
+          <RefreshCw className={`w-3.5 h-3.5 ${actualizando ? 'animate-spin' : ''}`} /> Actualizar
         </button>
       </div>
 
@@ -199,25 +197,7 @@ export default function PagosManuales() {
         </div>
       )}
 
-      {recientes.length > 0 && (
-        <div>
-          <h3 className="text-[13px] font-medium text-gray-700 mb-2">Últimos pagos</h3>
-          <div className="rounded-xl border border-gray-100 bg-white divide-y divide-gray-50">
-            {recientes.map((p) => (
-              <div key={p.id} className="flex items-center gap-3 px-4 py-2.5 text-[13px]">
-                {p.payeeType === 'driver'
-                  ? <Car className="w-3.5 h-3.5 text-gray-400" />
-                  : <ConciergeBell className="w-3.5 h-3.5 text-gray-400" />}
-                <span className="font-medium text-gray-900">{formatCurrency(p.amountCents / 100)}</span>
-                <span className="text-gray-400">·</span>
-                <span className="text-gray-500">{p.method}</span>
-                {p.reference && <span className="text-gray-400 font-mono text-[12px]">{p.reference}</span>}
-                <span className="ml-auto text-gray-400">{formatDate(p.paidAt)} · {p.createdBy}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      <HistorialDePagos version={version} />
     </div>
   );
 }
