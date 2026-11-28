@@ -19,11 +19,11 @@
 
 import { useEffect, useState } from 'react';
 import { adminFetch } from '@/lib/api';
-import { formatCurrency, formatDate } from '@/lib/utils';
+import { formatCurrency, formatDate, formatUrbontId } from '@/lib/utils';
 import type { CuentaDeCobro } from './CuentasDeCobro';
 import {
   AlertTriangle, Car, Check, CheckCircle2, ConciergeBell, Copy, Eye, FileUp,
-  Loader2, Mail, ShieldAlert, ShieldCheck, X,
+  Loader2, Mail, MapPin, ShieldAlert, ShieldCheck, X,
 } from 'lucide-react';
 
 export interface DatosBancarios {
@@ -41,6 +41,30 @@ export interface SaldoParaPagar {
   desde: string;
   cuenta: CuentaDeCobro;
 }
+
+/** Un viaje de los que componen el saldo, con todos sus cobros sumados. */
+interface ViajePorPagar {
+  rideId: string | null;
+  fecha: string;
+  origen: string | null;
+  destino: string | null;
+  totalCents: number;
+  conceptos: string[];
+}
+
+interface ViajesPorPagar {
+  viajes: ViajePorPagar[];
+  totalCents: number;
+}
+
+/** Lo que cada cobro del viaje significa para quien paga. `ride` es la carrera misma y no se rotula. */
+const CONCEPTOS: Record<string, string> = {
+  tip: 'Propina',
+  cleaning: 'Limpieza',
+  hourly_extra: 'Horas extra',
+  cancellation_fee: 'Cancelación',
+  no_show_fee: 'No-show',
+};
 
 const METODOS = [
   ['ach', 'Transferencia ACH'],
@@ -68,6 +92,18 @@ export default function DialogoDePago({
   const [viendo, setViendo] = useState(false);
   const [enviando, setEnviando] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // La lista de viajes es información para quien paga, no un requisito: si no
+  // carga, el modal sigue sirviendo para pagar.
+  const [lista, setLista] = useState<ViajesPorPagar | null>(null);
+  const [listaFallo, setListaFallo] = useState(false);
+
+  useEffect(() => {
+    let vigente = true;
+    adminFetch(`/payouts/${saldo.payeeId}/pending`)
+      .then((r: ViajesPorPagar) => { if (vigente) setLista(r && Array.isArray(r.viajes) ? r : null); })
+      .catch(() => { if (vigente) setListaFallo(true); });
+    return () => { vigente = false; };
+  }, [saldo.payeeId]);
 
   // Escape cierra, salvo mientras se está registrando: cerrar a medias dejaría a
   // quien paga sin saber si el pago llegó a apuntarse.
@@ -152,6 +188,49 @@ export default function DialogoDePago({
             </div>
             <div className="text-[12px] text-gray-500">Se marcarán como pagados {viajes}.</div>
           </div>
+
+          {/* De qué viajes sale ese importe. Es la misma cuenta que hará el pago:
+              el micro suma las partes pendientes al momento de pagar. */}
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-[12px] font-medium uppercase tracking-wide text-gray-500">
+                Viajes que se pagan{lista ? ` (${lista.viajes.length})` : ''}
+              </h3>
+              {lista && <span className="text-[12px] text-gray-500">{formatCurrency(lista.totalCents / 100)}</span>}
+            </div>
+
+            {!lista && !listaFallo && (
+              <div className="flex items-center gap-2 rounded-xl border border-gray-100 px-4 py-3 text-[12px] text-gray-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Cargando viajes…
+              </div>
+            )}
+            {listaFallo && (
+              <div className="rounded-xl border border-gray-100 px-4 py-3 text-[12px] text-gray-500">
+                No se pudo cargar el detalle de viajes. Puedes pagar igual: el importe sale del libro.
+              </div>
+            )}
+            {lista && lista.viajes.length === 0 && (
+              <div className="rounded-xl border border-gray-100 px-4 py-3 text-[12px] text-gray-500">
+                No hay viajes pendientes de pago.
+              </div>
+            )}
+            {lista && lista.viajes.length > 0 && (
+              <div className="max-h-56 overflow-y-auto rounded-xl border border-gray-100 divide-y divide-gray-50">
+                {lista.viajes.map((v, i) => (
+                  <FilaDeViaje key={`${v.rideId ?? 'cobro'}-${i}`} viaje={v} />
+                ))}
+              </div>
+            )}
+            {lista && lista.totalCents !== saldo.totalCents && (
+              <div className="mt-2 flex items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-[12px] text-amber-800">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  Desde que abriste la pantalla cambió lo pendiente: al confirmar se salda lo que
+                  suma esta lista, {formatCurrency(lista.totalCents / 100)}.
+                </span>
+              </div>
+            )}
+          </section>
 
           {/* A dónde. */}
           <section>
@@ -316,6 +395,33 @@ export default function DialogoDePago({
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Un viaje de la lista: ruta, cuándo fue, qué cobros lo componen y cuánto se le debe. */
+function FilaDeViaje({ viaje: v }: { viaje: ViajePorPagar }) {
+  const extras = v.conceptos.filter((c) => c !== 'ride');
+  const ruta = v.origen || v.destino ? `${v.origen ?? '—'} → ${v.destino ?? '—'}` : null;
+
+  return (
+    <div className="flex items-start gap-3 px-4 py-2.5">
+      <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-gray-300" />
+      <div className="min-w-0 grow">
+        <div className="truncate text-[13px] text-gray-900" title={ruta ?? undefined}>
+          {ruta ?? (v.rideId ? `Viaje ${formatUrbontId(v.rideId)}` : 'Cobro sin viaje')}
+        </div>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-gray-400">
+          <span>{formatDate(v.fecha)}</span>
+          {v.rideId && ruta && <span className="font-mono">{formatUrbontId(v.rideId)}</span>}
+          {extras.map((c) => (
+            <span key={c} className="rounded-full bg-gray-100 px-1.5 py-px text-[10px] font-medium text-gray-600">
+              + {CONCEPTOS[c] ?? c}
+            </span>
+          ))}
+        </div>
+      </div>
+      <div className="shrink-0 text-[13px] font-medium text-gray-900">{formatCurrency(v.totalCents / 100)}</div>
     </div>
   );
 }
