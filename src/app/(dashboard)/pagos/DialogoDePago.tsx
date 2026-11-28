@@ -20,10 +20,11 @@
 import { useEffect, useState } from 'react';
 import { adminFetch } from '@/lib/api';
 import { formatCurrency, formatDate, formatUrbontId } from '@/lib/utils';
+import { MAX_COPIAS, validarCopia } from '@/lib/correos';
 import type { CuentaDeCobro } from './CuentasDeCobro';
 import {
   AlertTriangle, Car, Check, CheckCircle2, ConciergeBell, Copy, Eye, FileUp,
-  Loader2, Mail, MapPin, ShieldAlert, ShieldCheck, X,
+  Loader2, Mail, MapPin, Plus, ShieldAlert, ShieldCheck, X,
 } from 'lucide-react';
 
 export interface DatosBancarios {
@@ -79,8 +80,17 @@ export default function DialogoDePago({
   onClose,
 }: {
   saldo: SaldoParaPagar;
-  /** Sube el justificante y registra el pago. Si algo falla, lanza el error. */
-  onPagar: (method: string, reference: string, notes: string, comprobante: File | null) => Promise<void>;
+  /**
+   * Sube el justificante y registra el pago. `copiasA` son los correos que, además
+   * del cobrador, reciben el aviso. Si algo falla, lanza el error.
+   */
+  onPagar: (
+    method: string,
+    reference: string,
+    notes: string,
+    comprobante: File | null,
+    copiasA: string[],
+  ) => Promise<void>;
   onClose: () => void;
 }) {
   const c = saldo.cuenta;
@@ -96,6 +106,23 @@ export default function DialogoDePago({
   // carga, el modal sigue sirviendo para pagar.
   const [lista, setLista] = useState<ViajesPorPagar | null>(null);
   const [listaFallo, setListaFallo] = useState(false);
+
+  // A quién le llega el aviso. Se lee aparte de la lista de viajes para que
+  // ninguna de las dos dependa de la otra.
+  const [destino, setDestino] = useState<{ email: string | null; nombre: string | null } | null>(null);
+  const [destinoFallo, setDestinoFallo] = useState(false);
+  const [copias, setCopias] = useState<string[]>([]);
+  const [agregando, setAgregando] = useState(false);
+  const [nuevoCorreo, setNuevoCorreo] = useState('');
+  const [errorCorreo, setErrorCorreo] = useState<string | null>(null);
+
+  useEffect(() => {
+    let vigente = true;
+    adminFetch(`/payouts/${saldo.payeeId}/notify-email`)
+      .then((r: { email: string | null; nombre: string | null }) => { if (vigente) setDestino(r); })
+      .catch(() => { if (vigente) setDestinoFallo(true); });
+    return () => { vigente = false; };
+  }, [saldo.payeeId]);
 
   useEffect(() => {
     let vigente = true;
@@ -130,11 +157,36 @@ export default function DialogoDePago({
     }
   }
 
+  /** Añade el correo escrito a la lista. Devuelve la lista nueva, o `null` si no vale. */
+  function agregarCorreo(): string[] | null {
+    const r = validarCopia(nuevoCorreo, copias, destino?.email);
+    if (!r.ok) {
+      setErrorCorreo(r.error);
+      return null;
+    }
+    const lista = [...copias, r.correo];
+    setCopias(lista);
+    setNuevoCorreo('');
+    setErrorCorreo(null);
+    setAgregando(false);
+    return lista;
+  }
+
   async function confirmar() {
+    // Un correo escrito y sin añadir no se pierde ni se ignora: se añade ahora, o
+    // se avisa de que no vale. Mandar el pago sin la copia que el usuario creía
+    // haber puesto sería un fallo silencioso.
+    let copiasA = copias;
+    if (agregando && nuevoCorreo.trim()) {
+      const lista = agregarCorreo();
+      if (!lista) return;
+      copiasA = lista;
+    }
+
     setEnviando(true);
     setError(null);
     try {
-      await onPagar(metodo, referencia.trim(), notas.trim(), comprobante);
+      await onPagar(metodo, referencia.trim(), notas.trim(), comprobante, copiasA);
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'No se pudo registrar el pago.');
@@ -357,13 +409,94 @@ export default function DialogoDePago({
             </div>
           </section>
 
-          <div className="flex items-start gap-2 text-[12px] text-gray-500">
-            <Mail className="mt-0.5 h-3.5 w-3.5 shrink-0 text-gray-400" />
-            <span>
-              Al confirmar, {saldo.payeeType === 'driver' ? 'el chofer' : 'el valet'} recibe un correo con el
-              importe{comprobante ? ' y el enlace al comprobante' : ''}.
-            </span>
-          </div>
+          {/* A quién le llega el aviso, y a quién más. */}
+          <section>
+            <h3 className="mb-2 text-[12px] font-medium uppercase tracking-wide text-gray-500">Aviso por correo</h3>
+
+            <div className="space-y-2 rounded-xl border border-gray-200 px-4 py-3">
+              <div className="flex items-center gap-2 text-[13px]">
+                <Mail className="h-3.5 w-3.5 shrink-0 text-gray-400" />
+                {destino === null && !destinoFallo && <span className="text-gray-400">Buscando su correo…</span>}
+                {destinoFallo && (
+                  <span className="text-gray-500">No se pudo leer su correo; el aviso saldrá al de su perfil.</span>
+                )}
+                {destino && destino.email && (
+                  <span className="min-w-0 truncate text-gray-900">
+                    {destino.nombre && <span className="text-gray-500">{destino.nombre} · </span>}
+                    {destino.email}
+                  </span>
+                )}
+                {destino && !destino.email && (
+                  <span className="text-amber-700">Su perfil no tiene correo: no recibirá el aviso.</span>
+                )}
+              </div>
+
+              {copias.map((c) => (
+                <div key={c} className="flex items-center gap-2 text-[13px]">
+                  <Mail className="h-3.5 w-3.5 shrink-0 text-gray-300" />
+                  <span className="min-w-0 grow truncate text-gray-900">{c}</span>
+                  <span className="shrink-0 rounded-full bg-gray-100 px-1.5 py-px text-[10px] font-medium text-gray-600">Copia</span>
+                  <button
+                    type="button"
+                    onClick={() => setCopias((v) => v.filter((x) => x !== c))}
+                    aria-label={`Quitar ${c}`}
+                    className="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+
+              {agregando ? (
+                <div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="email"
+                      value={nuevoCorreo}
+                      onChange={(e) => { setNuevoCorreo(e.target.value); setErrorCorreo(null); }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') { e.preventDefault(); agregarCorreo(); }
+                        // Escape cierra el modal entero; aquí sólo cancela este campo.
+                        if (e.key === 'Escape') {
+                          e.stopPropagation();
+                          setAgregando(false);
+                          setNuevoCorreo('');
+                          setErrorCorreo(null);
+                        }
+                      }}
+                      placeholder="correo@ejemplo.com"
+                      autoFocus
+                      aria-label="Otro correo que recibe copia"
+                      className="block w-full rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-[13px] text-gray-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => agregarCorreo()}
+                      className="shrink-0 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-[13px] text-gray-700 hover:bg-gray-50"
+                    >
+                      Agregar
+                    </button>
+                  </div>
+                  {errorCorreo && <p className="mt-1 text-[12px] text-red-600">{errorCorreo}</p>}
+                </div>
+              ) : (
+                copias.length < MAX_COPIAS && (
+                  <button
+                    type="button"
+                    onClick={() => setAgregando(true)}
+                    className="flex items-center gap-1.5 text-[13px] text-(--brand) hover:underline"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Agregar otro correo
+                  </button>
+                )
+              )}
+            </div>
+
+            <p className="mt-1.5 text-[12px] text-gray-500">
+              Al confirmar, reciben el importe{comprobante ? ' y el enlace al comprobante' : ''}.
+              {comprobante && copias.length > 0 && ' El comprobante lleva datos bancarios: añade sólo a quien deba verlos.'}
+            </p>
+          </section>
 
           {error && (
             <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-[13px] text-red-700">

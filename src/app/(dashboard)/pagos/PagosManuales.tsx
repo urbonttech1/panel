@@ -163,7 +163,7 @@ export default function PagosManuales() {
               saldo={s}
               // Los errores NO se atrapan aquí: el modal los enseña dentro, sin
               // cerrarse, para que no se pierdan la referencia ni el archivo.
-              onPagar={async (method, reference, notes, comprobante) => {
+              onPagar={async (method, reference, notes, comprobante, copiasA) => {
                 // El comprobante se sube ANTES de registrar el pago.
                 //
                 // Si se hiciera al revés y la subida fallara, quedaría un
@@ -175,14 +175,23 @@ export default function PagosManuales() {
                   documentPath = await subirComprobante(s.payeeId, comprobante);
                 }
 
-                await adminFetch(`/payouts/${s.payeeId}/pay`, {
+                const respuesta = await adminFetch(`/payouts/${s.payeeId}/pay`, {
                   method: 'POST',
-                  body: JSON.stringify({ method, reference, notes, documentPath }),
+                  body: JSON.stringify({
+                    method, reference, notes, documentPath,
+                    ...(copiasA.length > 0 ? { copyTo: copiasA } : {}),
+                  }),
                 });
                 // Desde aquí el pago YA está registrado: nada de lo que sigue
                 // puede lanzar, o el modal ofrecería reintentar y se pagaría dos
                 // veces. `cargar` atrapa sus propios errores.
                 toast.success('Pago registrado');
+                // Un servidor anterior a las copias las ignora sin decir nada, y
+                // quien las añadió creería que salieron. Si no las devolvió,
+                // no las entendió.
+                if (copiasA.length > 0 && !Array.isArray(respuesta?.copias)) {
+                  toast.warning('El pago se registró, pero este servidor no envía copias del aviso.');
+                }
                 await cargar();
               }}
             />
@@ -220,7 +229,7 @@ function FilaDePersona({
   onPagar,
 }: {
   saldo: Saldo;
-  onPagar: (method: string, reference: string, notes: string, comprobante: File | null) => Promise<void>;
+  onPagar: (method: string, reference: string, notes: string, comprobante: File | null, copiasA: string[]) => Promise<void>;
 }) {
   const [abierto, setAbierto] = useState(false);
   const c = saldo.cuenta;
