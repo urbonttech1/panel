@@ -1,0 +1,350 @@
+'use client';
+
+/**
+ * «Pagar» — el modal donde quien reparte el dinero deja constancia de una
+ * transferencia que ya hizo desde el banco.
+ *
+ * Mismas tres reglas que la pantalla de la que sale, y aquí se ven a la vista:
+ *
+ *  1. **El importe no se escribe.** Sale del libro y se enseña grande para que
+ *     quien transfiere sepa cuánto poner en el banco.
+ *  2. **El número de cuenta no se pinta de entrada.** Se pide con un botón, y esa
+ *     consulta queda registrada con el nombre de quien la hizo.
+ *  3. **Esto no mueve dinero.** Sólo apunta que ya ocurrió.
+ *
+ * Si falla el pago o la subida del justificante, el error se ve DENTRO del modal
+ * y los datos escritos se conservan: arriba del overlay no se vería, y perder la
+ * referencia y el archivo por un fallo de red sería peor que el fallo.
+ */
+
+import { useEffect, useState } from 'react';
+import { adminFetch } from '@/lib/api';
+import { formatCurrency, formatDate } from '@/lib/utils';
+import type { CuentaDeCobro } from './CuentasDeCobro';
+import {
+  AlertTriangle, Car, Check, CheckCircle2, ConciergeBell, Copy, Eye, FileUp,
+  Loader2, Mail, ShieldAlert, ShieldCheck, X,
+} from 'lucide-react';
+
+export interface DatosBancarios {
+  routingNumber?: string;
+  accountNumber?: string;
+  zelleEmail?: string;
+}
+
+/** Lo que el modal necesita de una fila de «Pendiente de pagar». */
+export interface SaldoParaPagar {
+  payeeType: 'driver' | 'valet';
+  payeeId: string;
+  totalCents: number;
+  partesPendientes: number;
+  desde: string;
+  cuenta: CuentaDeCobro;
+}
+
+const METODOS = [
+  ['ach', 'Transferencia ACH'],
+  ['zelle', 'Zelle'],
+  ['cash', 'Efectivo'],
+  ['other', 'Otro'],
+] as const;
+
+export default function DialogoDePago({
+  saldo,
+  onPagar,
+  onClose,
+}: {
+  saldo: SaldoParaPagar;
+  /** Sube el justificante y registra el pago. Si algo falla, lanza el error. */
+  onPagar: (method: string, reference: string, notes: string, comprobante: File | null) => Promise<void>;
+  onClose: () => void;
+}) {
+  const c = saldo.cuenta;
+  const [metodo, setMetodo] = useState<string>(c.method);
+  const [referencia, setReferencia] = useState('');
+  const [notas, setNotas] = useState('');
+  const [comprobante, setComprobante] = useState<File | null>(null);
+  const [datos, setDatos] = useState<DatosBancarios | null>(null);
+  const [viendo, setViendo] = useState(false);
+  const [enviando, setEnviando] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Escape cierra, salvo mientras se está registrando: cerrar a medias dejaría a
+  // quien paga sin saber si el pago llegó a apuntarse.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !enviando) onClose(); };
+    window.addEventListener('keydown', onKey);
+    const anterior = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.body.style.overflow = anterior;
+    };
+  }, [enviando, onClose]);
+
+  async function verDatos() {
+    setViendo(true);
+    setError(null);
+    try {
+      setDatos(await adminFetch(`/payouts/${saldo.payeeId}/bank-details`));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudieron leer los datos para transferir.');
+    } finally {
+      setViendo(false);
+    }
+  }
+
+  async function confirmar() {
+    setEnviando(true);
+    setError(null);
+    try {
+      await onPagar(metodo, referencia.trim(), notas.trim(), comprobante);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'No se pudo registrar el pago.');
+      setEnviando(false);
+    }
+  }
+
+  const sinVerificar = c.status !== 'verified';
+  const viajes = `${saldo.partesPendientes} viaje${saldo.partesPendientes === 1 ? '' : 's'}`;
+
+  return (
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4 backdrop-blur-[1px]">
+      {/* El fondo NO cierra el modal: hay una referencia y un archivo escritos, y
+          un clic de más no debería tirarlos. */}
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dialogo-de-pago-titulo"
+        className="flex max-h-[92vh] w-[34rem] max-w-full flex-col overflow-hidden rounded-2xl bg-white shadow-xl"
+      >
+        {/* Cabecera */}
+        <div className="flex items-start gap-3 border-b border-gray-100 px-6 py-4">
+          <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gray-100 text-gray-500">
+            {saldo.payeeType === 'driver' ? <Car className="h-4 w-4" /> : <ConciergeBell className="h-4 w-4" />}
+          </div>
+          <div className="min-w-0 grow">
+            <h2 id="dialogo-de-pago-titulo" className="truncate text-[15px] font-semibold text-gray-900">
+              {c.holderName}
+            </h2>
+            <p className="text-[12px] text-gray-500">
+              {saldo.payeeType === 'driver' ? 'Chofer' : 'Valet'} · {viajes} · desde {formatDate(saldo.desde)}
+            </p>
+          </div>
+          <button
+            onClick={onClose}
+            disabled={enviando}
+            aria-label="Cerrar"
+            className="rounded-lg p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600 disabled:opacity-40"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Cuerpo */}
+        <div className="space-y-5 overflow-y-auto px-6 py-5">
+          {/* El importe: lo que hay que poner en el banco. */}
+          <div className="rounded-xl bg-gray-50 px-5 py-4">
+            <div className="text-[11px] uppercase tracking-wide text-gray-400">Importe a transferir</div>
+            <div className="text-3xl font-semibold tracking-tight text-gray-900">
+              {formatCurrency(saldo.totalCents / 100)}
+            </div>
+            <div className="text-[12px] text-gray-500">Se marcarán como pagados {viajes}.</div>
+          </div>
+
+          {/* A dónde. */}
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-[12px] font-medium uppercase tracking-wide text-gray-500">Transferir a</h3>
+              {c.status === 'verified' ? (
+                <span className="flex items-center gap-1 text-[12px] text-emerald-700">
+                  <ShieldCheck className="h-3.5 w-3.5" /> Cuenta verificada
+                </span>
+              ) : (
+                <span className="flex items-center gap-1 text-[12px] text-amber-700">
+                  <ShieldAlert className="h-3.5 w-3.5" /> Cuenta sin verificar
+                </span>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-gray-200 px-4 py-3">
+              <div className="text-[14px] font-medium text-gray-900">
+                {c.method === 'ach' ? (c.bankName ?? 'Banco') : 'Zelle'}{' '}
+                <span className="font-normal text-gray-500">{c.pista}</span>
+              </div>
+
+              {datos ? (
+                <div className="mt-2 space-y-1.5">
+                  {datos.zelleEmail
+                    ? <DatoCopiable etiqueta="Zelle" valor={datos.zelleEmail} />
+                    : (
+                      <>
+                        <DatoCopiable etiqueta="Routing" valor={datos.routingNumber ?? ''} />
+                        <DatoCopiable etiqueta="Cuenta" valor={datos.accountNumber ?? ''} />
+                      </>
+                    )}
+                </div>
+              ) : (
+                <button
+                  onClick={() => void verDatos()}
+                  disabled={viendo}
+                  className="mt-2 flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-[13px] text-gray-700 hover:bg-gray-50 disabled:opacity-60"
+                >
+                  {viendo ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eye className="h-3.5 w-3.5" />}
+                  Ver datos para transferir
+                </button>
+              )}
+              {!datos && (
+                <p className="mt-1.5 text-[11px] text-gray-400">Queda registrado quién los consultó.</p>
+              )}
+            </div>
+
+            {sinVerificar && (
+              <div className="mt-2 flex items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-[12px] text-amber-800">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {c.status === 'rejected'
+                    ? 'Esta cuenta fue rechazada. '
+                    : 'Nadie ha validado esta cuenta todavía. '}
+                  Verifícala en «Cuentas de cobro» antes de transferir.
+                </span>
+              </div>
+            )}
+          </section>
+
+          {/* Cómo se pagó. */}
+          <section className="space-y-3">
+            <h3 className="text-[12px] font-medium uppercase tracking-wide text-gray-500">Cómo lo pagaste</h3>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="text-[12px] text-gray-500">
+                Método
+                <select
+                  value={metodo}
+                  onChange={(e) => setMetodo(e.target.value)}
+                  className="mt-1 block w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] text-gray-900"
+                >
+                  {METODOS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </label>
+
+              <label className="text-[12px] text-gray-500">
+                Nº de confirmación del banco
+                <input
+                  value={referencia}
+                  onChange={(e) => setReferencia(e.target.value)}
+                  placeholder="Opcional"
+                  autoFocus
+                  className="mt-1 block w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] text-gray-900"
+                />
+              </label>
+            </div>
+
+            <label className="block text-[12px] text-gray-500">
+              Nota (opcional)
+              <input
+                value={notas}
+                onChange={(e) => setNotas(e.target.value)}
+                className="mt-1 block w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] text-gray-900"
+              />
+            </label>
+
+            {/* El justificante del banco. Viaja por correo como enlace firmado que
+                caduca, no como adjunto: lleva su número de cuenta. */}
+            <div>
+              <div className="mb-1 text-[12px] text-gray-500">Comprobante de la transferencia (PDF o imagen)</div>
+              <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-dashed border-gray-300 px-4 py-3 text-[13px] text-gray-600 hover:border-gray-400 hover:bg-gray-50">
+                <FileUp className="h-4 w-4 shrink-0 text-gray-400" />
+                <span className="min-w-0 grow truncate">
+                  {comprobante ? comprobante.name : 'Elegir archivo'}
+                </span>
+                {comprobante && (
+                  <button
+                    type="button"
+                    onClick={(e) => { e.preventDefault(); setComprobante(null); }}
+                    className="shrink-0 text-[12px] text-gray-400 hover:text-gray-600"
+                  >
+                    Quitar
+                  </button>
+                )}
+                <input
+                  type="file"
+                  accept="application/pdf,image/jpeg,image/png,image/webp"
+                  onChange={(e) => setComprobante(e.target.files?.[0] ?? null)}
+                  className="sr-only"
+                />
+              </label>
+            </div>
+          </section>
+
+          <div className="flex items-start gap-2 text-[12px] text-gray-500">
+            <Mail className="mt-0.5 h-3.5 w-3.5 shrink-0 text-gray-400" />
+            <span>
+              Al confirmar, {saldo.payeeType === 'driver' ? 'el chofer' : 'el valet'} recibe un correo con el
+              importe{comprobante ? ' y el enlace al comprobante' : ''}.
+            </span>
+          </div>
+
+          {error && (
+            <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-100 bg-red-50 px-3 py-2.5 text-[13px] text-red-700">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Pie */}
+        <div className="flex items-center justify-between gap-3 border-t border-gray-100 bg-gray-50/60 px-6 py-4">
+          <span className="text-[11px] text-gray-400">Esto no mueve dinero: deja constancia de una transferencia ya hecha.</span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              onClick={onClose}
+              disabled={enviando}
+              className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+            >
+              Cancelar
+            </button>
+            <button
+              onClick={() => void confirmar()}
+              disabled={enviando}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-[13px] font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+            >
+              {enviando ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+              Ya transferí {formatCurrency(saldo.totalCents / 100)}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Un dato para pegar en el banco, con su botón de copiar. */
+function DatoCopiable({ etiqueta, valor }: { etiqueta: string; valor: string }) {
+  const [copiado, setCopiado] = useState(false);
+
+  async function copiar() {
+    try {
+      await navigator.clipboard.writeText(valor);
+      setCopiado(true);
+      setTimeout(() => setCopiado(false), 1500);
+    } catch {
+      // Sin permiso del portapapeles el dato sigue a la vista para copiarlo a mano.
+    }
+  }
+
+  return (
+    <div className="flex items-center gap-2 rounded-lg bg-gray-50 px-3 py-1.5">
+      <span className="w-14 shrink-0 text-[11px] uppercase tracking-wide text-gray-400">{etiqueta}</span>
+      <span className="grow select-all font-mono text-[13px] text-gray-900">{valor}</span>
+      <button
+        onClick={() => void copiar()}
+        aria-label={`Copiar ${etiqueta}`}
+        className="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-200 hover:text-gray-600"
+      >
+        {copiado ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+      </button>
+    </div>
+  );
+}
