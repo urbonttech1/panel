@@ -1,16 +1,18 @@
 'use client';
 
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { getToken } from '@/lib/api';
+import { adminFetch, getToken } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
 import {
   resolvePreset, todayInBogota, type DateRangePreset,
 } from '@/lib/financiero-date-range';
 import {
-  AlertTriangle, Calendar, RefreshCw, BarChart3, MessageCircle, Cloud,
+  AlertTriangle, Calendar, RefreshCw, BarChart3, MessageCircle, Cloud, Receipt,
   ShieldAlert, TrendingUp, TrendingDown, Minus, History, Printer,
 } from 'lucide-react';
 import { Skeleton } from '@/components/ui/skeleton';
+import { puedeEditarCostos, puedeVerFinanciero, type RespuestaDeCostos } from '@/lib/costosAdicionales';
+import CostosAdicionales from './CostosAdicionales';
 
 // ── Tipos (el desglose y el parseo numérico se hacen en los routes) ──────────
 
@@ -46,7 +48,7 @@ interface AuditEntry {
   reason?: string;
 }
 
-type Tab = 'summary' | 'twilio' | 'aws' | 'audit';
+type Tab = 'summary' | 'twilio' | 'aws' | 'costs' | 'audit';
 
 // ── Formato (USD: ambos proveedores facturan en dólares) ─────────────────────
 
@@ -98,6 +100,13 @@ export default function FinancieroPage() {
   // Se incrementa para forzar una recarga cuando el rango no cambió.
   const [refreshNonce, setRefreshNonce] = useState(0);
 
+  // Costos adicionales (los apuntados a mano). Se piden con el mismo rango que Twilio porque
+  // el Resumen suma su total; tras agregar o editar uno, `costsNonce` los vuelve a pedir.
+  const [costs, setCosts] = useState<RespuestaDeCostos | null>(null);
+  const [loadingCosts, setLoadingCosts] = useState(true);
+  const [costsError, setCostsError] = useState<string | null>(null);
+  const [costsNonce, setCostsNonce] = useState(0);
+
   // Auditoría: sólo la pide un owner, y sólo cuando abre esa pestaña.
   const [auditLog, setAuditLog] = useState<AuditEntry[] | null>(null);
   const [loadingAudit, setLoadingAudit] = useState(false);
@@ -110,8 +119,12 @@ export default function FinancieroPage() {
   );
   const rangeKey = `${start}|${end}`;
 
-  const canAccess = !!user && (user.role === 'owner' || user.role === 'analyst');
+  // Los tres roles que el servidor ya admite en el Financiero (`financiero-auth.ts`). Antes
+  // faltaba `finance`: el menú se lo mostraba y esta página lo mandaba a «Acceso restringido».
+  const canAccess = !!user && puedeVerFinanciero(user.role);
   const isOwner = user?.role === 'owner';
+  // Cosmético: esconde los botones. Quien puede escribir lo decide el servidor.
+  const canEditCosts = puedeEditarCostos(user?.role);
 
   const call = useCallback(async (path: string) => {
     // Nota: NO usar adminFetch — prefija /api/admin, que cae en el proxy catch-all
@@ -151,6 +164,28 @@ export default function FinancieroPage() {
 
     return () => { cancelled = true; };
   }, [canAccess, call, start, end, refreshNonce]);
+
+  // Costos adicionales: vienen del backend de Urbont (no de un route handler local), así que
+  // aquí sí va `adminFetch`. Un fallo no tumba el resto del Financiero: sólo marca esta parte.
+  useEffect(() => {
+    if (!canAccess) return;
+    let cancelled = false;
+    (async () => {
+      setLoadingCosts(true);
+      setCostsError(null);
+      try {
+        const data: RespuestaDeCostos = await adminFetch(`/financial/extra-costs?from=${start}&to=${end}`);
+        if (!cancelled) setCosts(data);
+      } catch (err) {
+        if (cancelled) return;
+        setCostsError(describeError(err, 'los costos adicionales'));
+        setCosts(null);
+      } finally {
+        if (!cancelled) setLoadingCosts(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [canAccess, start, end, refreshNonce, costsNonce]);
 
   // AWS: cada consulta cuesta ~USD 0.02, así que es explícita y se cachea por rango.
   const loadAws = useCallback(async (force = false) => {
@@ -213,7 +248,7 @@ export default function FinancieroPage() {
           <ShieldAlert className="w-12 h-12 text-red-500 mx-auto mb-4" />
           <h1 className="text-lg font-semibold text-gray-900 mb-2">Acceso restringido</h1>
           <p className="text-sm text-gray-600">
-            El módulo Financiero está limitado a los roles <strong>Owner</strong> y <strong>Analyst</strong>.
+            El módulo Financiero está limitado a los roles <strong>Owner</strong>, <strong>Analyst</strong> y <strong>Finanzas</strong>.
           </p>
           {user && <p className="text-xs text-gray-400 mt-3">Tu rol actual: {user.role}</p>}
         </div>
@@ -224,8 +259,18 @@ export default function FinancieroPage() {
   // Resumen compara infraestructura completa, no sólo WhatsApp: usar totalCost acá
   // mostraría "$0" con la cuenta gastando de verdad en SMS/números/A2P, como si
   // Twilio no costara nada.
-  const combined = twilio ? twilio.totalAccountCost + (awsFresh?.totalCost ?? 0) : null;
-  const twilioShare = combined && combined > 0 ? ((twilio!.totalAccountCost / combined) * 100) : 0;
+  //
+  // Los costos adicionales entran en el total. Si no se pudieron leer (la API aún sin
+  // actualizar, una caída), el total sigue siendo Twilio + AWS y LO DICE debajo: callar
+  // que falta una parte sería enseñar una cifra incompleta como si fuera completa.
+  const extrasCents = costs?.totalCents ?? 0;
+  const extrasUsd = extrasCents / 100;
+  const extrasDisponibles = costs !== null;
+  const combined = twilio ? twilio.totalAccountCost + (awsFresh?.totalCost ?? 0) + extrasUsd : null;
+  const compartido = (n: number) => (combined && combined > 0 ? (n / combined) * 100 : 0);
+  const twilioShare = twilio ? compartido(twilio.totalAccountCost) : 0;
+  const awsShare = compartido(awsFresh?.totalCost ?? 0);
+  const extrasShare = compartido(extrasUsd);
 
   return (
     <div className="space-y-4">
@@ -235,7 +280,7 @@ export default function FinancieroPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="page-title">Financiero</h1>
-          <p className="text-[13px] text-gray-500">Gastos de infraestructura · Twilio + AWS</p>
+          <p className="text-[13px] text-gray-500">Gastos de infraestructura y costos adicionales · Twilio + AWS + otros</p>
           {/* Sólo visible al imprimir: dice quién y cuándo generó el reporte. */}
           <p className="hidden print:block text-[11px] text-gray-400 mt-1">
             Generado por {user?.name ?? 'desconocido'} · {new Date().toLocaleString('es-CO')}
@@ -315,6 +360,7 @@ export default function FinancieroPage() {
             { id: 'summary', label: 'Resumen', icon: BarChart3 },
             { id: 'twilio', label: 'Twilio', icon: MessageCircle },
             { id: 'aws', label: 'AWS', icon: Cloud },
+            { id: 'costs', label: 'Costos adicionales', icon: Receipt },
             // Sólo owner: es un dato sobre quién más accede al módulo, no un
             // reporte de costos — un analyst no necesita verlo.
             ...(isOwner ? [{ id: 'audit', label: 'Auditoría', icon: History }] as const : []),
@@ -342,7 +388,7 @@ export default function FinancieroPage() {
       <div className={`${tab === 'summary' ? 'block' : 'hidden'} print:block`}>
       {loadingTwilio ? <MetricSkeleton /> : twilio && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <Metric
                 label="Twilio" value={usd(twilio.totalAccountCost)} accent="var(--brand)"
                 hint={
@@ -365,6 +411,20 @@ export default function FinancieroPage() {
                   </span>
                 }
               />
+              <Metric
+                label="Costos adicionales"
+                value={loadingCosts ? '…' : extrasDisponibles ? usd(extrasUsd) : '—'}
+                accent="#7c3aed"
+                hint={
+                  <span className="text-[11.5px] text-gray-400">
+                    {loadingCosts
+                      ? 'consultando…'
+                      : extrasDisponibles
+                        ? `${costs!.total} costo${costs!.total === 1 ? '' : 's'} en el periodo`
+                        : 'no disponibles'}
+                  </span>
+                }
+              />
               {/* Sin AWS el "combinado" sería idéntico al de Twilio: repetir la
                   misma cifra bajo otro rótulo hace parecer que el total ya está. */}
               <Metric
@@ -372,8 +432,14 @@ export default function FinancieroPage() {
                 value={awsFresh ? usd(combined ?? 0) : '—'}
                 accent="#059669"
                 hint={
-                  <span className="text-[11.5px] text-gray-400">
-                    {awsFresh ? 'Twilio + AWS' : 'esperando AWS'}
+                  <span className={`text-[11.5px] ${awsFresh && !loadingCosts && !extrasDisponibles ? 'text-amber-600' : 'text-gray-400'}`}>
+                    {!awsFresh
+                      ? 'esperando AWS'
+                      : loadingCosts
+                        ? 'Twilio + AWS + adicionales…'
+                        : extrasDisponibles
+                          ? 'Twilio + AWS + adicionales'
+                          : 'Twilio + AWS · sin los adicionales (no disponibles)'}
                   </span>
                 }
               />
@@ -387,13 +453,18 @@ export default function FinancieroPage() {
                 <h3 className="text-[13px] font-semibold text-gray-700 mb-3">Distribución</h3>
                 <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-gray-100">
                   <div className="bg-(--brand)" style={{ width: `${twilioShare}%` }} />
-                  <div className="bg-amber-500" style={{ width: `${100 - twilioShare}%` }} />
+                  <div className="bg-amber-500" style={{ width: `${awsShare}%` }} />
+                  <div className="bg-violet-600" style={{ width: `${extrasShare}%` }} />
                 </div>
-                <div className="mt-2.5 flex justify-between text-[12px] text-gray-600">
+                <div className="mt-2.5 flex flex-wrap justify-between gap-x-4 gap-y-1 text-[12px] text-gray-600">
                   <span><span className="inline-block w-2 h-2 rounded-full bg-(--brand) mr-1.5" />
                     Twilio {twilioShare.toFixed(1)}%</span>
                   <span><span className="inline-block w-2 h-2 rounded-full bg-amber-500 mr-1.5" />
-                    AWS {(100 - twilioShare).toFixed(1)}%</span>
+                    AWS {awsShare.toFixed(1)}%</span>
+                  {extrasDisponibles && (
+                    <span><span className="inline-block w-2 h-2 rounded-full bg-violet-600 mr-1.5" />
+                      Adicionales {extrasShare.toFixed(1)}%</span>
+                  )}
                 </div>
               </div>
             )}
@@ -572,6 +643,21 @@ export default function FinancieroPage() {
             </div>
           </div>
         )}
+      </div>
+
+      {/* ── Costos adicionales ─────────────────────────────────────────────── */}
+      {/* Lo apuntado a mano en el backend. Agregar y editar lo ven owner y finance; un
+          analyst lo ve sólo en lectura, y el servidor es quien lo hace cumplir. */}
+      <div className={`${tab === 'costs' ? 'block' : 'hidden'} print:block print:mt-6`}>
+        <CostosAdicionales
+          datos={costs}
+          cargando={loadingCosts}
+          error={costsError}
+          puedeEditar={canEditCosts}
+          periodo={{ start, end }}
+          onCambio={() => setCostsNonce((n) => n + 1)}
+          onReintentar={() => setCostsNonce((n) => n + 1)}
+        />
       </div>
 
       {/* ── Auditoría (sólo owner) ─────────────────────────────────────────── */}
